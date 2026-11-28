@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cardsharp console</title>
+<style>
+  :root {
+    --bg: #0e1014; --panel: #161a20; --line: #252b34; --ink: #e6e9ee; --dim: #8a94a3;
+    --block: #ff5d5d; --review: #f5b544; --ok: #4fd18b; --accent: #7aa2ff;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root { --bg: #f4f2ee; --panel: #fffdf9; --line: #e3ded5; --ink: #1d1f23; --dim: #6b6f78; --block: #c62f2f; --review: #a86a00; --ok: #1d8a52; --accent: #2f5bd8; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: baseline; padding: 20px 24px 12px; border-bottom: 1px solid var(--line); }
+  h1 { font: 600 18px var(--mono); margin: 0; letter-spacing: -0.02em; }
+  h1 span { color: var(--dim); font-weight: 400; }
+  .live { font: 12px var(--mono); color: var(--dim); }
+  .live::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); margin-right: 6px; animation: pulse 2s infinite; }
+  .live.off::before { background: var(--block); animation: none; }
+  @keyframes pulse { 50% { opacity: .3; } }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 1px; background: var(--line); border-bottom: 1px solid var(--line); }
+  .stat { background: var(--panel); padding: 14px 18px; }
+  .stat b { display: block; font: 600 22px var(--mono); font-variant-numeric: tabular-nums; }
+  .stat small { color: var(--dim); font-size: 12px; }
+  main { display: grid; grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr); gap: 24px; padding: 20px 24px 40px; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; padding: 16px; } header { padding: 16px; } }
+  h2 { font: 600 12px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  input { font: 12px var(--mono); background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; width: 140px; }
+  .alert { background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--review); border-radius: 6px; padding: 10px 14px; margin-bottom: 8px; }
+  .alert.block { border-left-color: var(--block); }
+  .alert.new { animation: flash 1.2s ease-out; }
+  @keyframes flash { from { background: color-mix(in srgb, var(--accent) 18%, var(--panel)); } }
+  .row { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; font-family: var(--mono); font-size: 13px; }
+  .sev { font-weight: 700; text-transform: uppercase; font-size: 11px; color: var(--review); }
+  .block .sev { color: var(--block); }
+  .amt { font-weight: 600; font-variant-numeric: tabular-nums; }
+  .score { color: var(--dim); }
+  .card { color: var(--accent); cursor: pointer; }
+  .confirmed { color: var(--ok); font-size: 11px; }
+  ul.reasons { margin: 6px 0 0; padding: 0; list-style: none; color: var(--dim); font-size: 13px; }
+  ul.reasons li::before { content: "› "; color: var(--ink); }
+  ul.reasons code { color: var(--ink); font-family: var(--mono); font-size: 12px; }
+  .merchant { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 10px 14px; margin-bottom: 8px; font-family: var(--mono); font-size: 13px; }
+  .merchant b { color: var(--block); }
+  .bar { height: 6px; background: var(--line); border-radius: 3px; margin-top: 6px; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: var(--block); }
+  .empty { color: var(--dim); font-style: italic; padding: 8px 0; }
+  p.note { color: var(--dim); font-size: 12px; margin: 14px 0 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>cardsharp <span>/ analyst console</span></h1>
+  <div class="live" id="live">live</div>
+</header>
+<section class="stats" id="stats"></section>
+<main>
+  <section>
+    <h2>Alerts <input id="filter" placeholder="filter card-0042" aria-label="Filter by card"></h2>
+    <div id="alerts"><div class="empty">Waiting for the first alert…</div></div>
+  </section>
+  <aside>
+    <h2>Compromised merchants</h2>
+    <div id="merchants"><div class="empty">None flagged yet. The investigator needs chargebacks first.</div></div>
+    <p class="note">Precision counts alerts later confirmed by a chargeback, so it climbs as disputes arrive. Duplicates should read 0: that is exactly-once doing its job.</p>
+  </aside>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const fmt$ = c => "$" + (c / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const pct = x => (x * 100).toFixed(1) + "%";
+const esc = s => String(s).replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+let card = "";
+
+function renderStats(s) {
+  const tiles = [
+    ["alerts", s.Alerts.toLocaleString()], ["blocked", s.Blocks.toLocaleString()], ["for review", s.Reviews.toLocaleString()],
+    ["chargebacks", s.Chargebacks.toLocaleString()], ["precision", pct(s.Precision)], ["recall", pct(s.Recall)],
+    ["flagged merchants", s.FlaggedMerchants], ["duplicate alerts", s.Duplicates],
+  ];
+  $("stats").innerHTML = tiles.map(([k, v]) => `<div class="stat"><b>${v}</b><small>${k}</small></div>`).join("");
+}
+
+function alertHTML(a, isNew) {
+  const reasons = (a.reasons || []).map(r => `<li><code>${esc(r.rule)}</code> ${esc(r.detail)} <span class="score">p=${r.p}</span></li>`).join("");
+  const when = new Date(a.event_time).toISOString().replace("T", " ").slice(0, 16);
+  return `<div class="alert ${a.severity}${isNew ? " new" : ""}">
+    <div class="row"><span class="sev">${a.severity}</span><span class="amt">${fmt$(a.amount_cents)}</span>
+    <span>${esc(a.category)}</span><span class="card" data-card="${esc(a.card_id)}">${esc(a.card_id)}</span>
+    <span class="score">score ${a.score.toFixed(3)}</span><span class="score">${when} UTC</span>
+    ${a.confirmed ? '<span class="confirmed">✓ charged back</span>' : ""}</div>
+    <ul class="reasons">${reasons}</ul></div>`;
+}
+
+function renderMerchants(ms) {
+  if (!ms || !ms.length) return;
+  ms.sort((a, b) => b.lift - a.lift);
+  $("merchants").innerHTML = ms.map(m => `<div class="merchant"><b>${esc(m.merchant_id)}</b> · ${m.fraud_cards} of ${m.total_cards} visitors later defrauded
+    <div class="score">${pct(m.rate)} vs ${pct(m.base_rate)} elsewhere · lift ${m.lift.toFixed(1)}×</div>
+    <div class="bar"><i style="width:${Math.min(100, m.rate * 100 * 2)}%"></i></div></div>`).join("");
+}
+
+async function snapshot() {
+  const r = await fetch("/api/snapshot" + (card ? "?card=" + encodeURIComponent(card) : ""));
+  const d = await r.json();
+  renderStats(d.stats);
+  renderMerchants(d.merchants);
+  $("alerts").innerHTML = (d.alerts || []).map(a => alertHTML(a, false)).join("") || '<div class="empty">No alerts yet.</div>';
+}
+
+let es;
+function connect() {
+  if (es) es.close();
+  es = new EventSource("/api/stream" + (card ? "?card=" + encodeURIComponent(card) : ""));
+  es.addEventListener("alert", e => {
+    const list = $("alerts");
+    if (list.querySelector(".empty")) list.innerHTML = "";
+    list.insertAdjacentHTML("afterbegin", alertHTML(JSON.parse(e.data), true));
+    while (list.children.length > 40) list.lastElementChild.remove();
+  });
+  es.addEventListener("stats", e => renderStats(JSON.parse(e.data)));
+  es.onopen = () => $("live").classList.remove("off");
+  es.onerror = () => $("live").classList.add("off");
+}
+
+$("alerts").addEventListener("click", e => {
+  const c = e.target.dataset && e.target.dataset.card;
+  if (c) { $("filter").value = c; setCard(c); }
+});
+$("filter").addEventListener("change", e => setCard(e.target.value.trim()));
+function setCard(c) { card = c; snapshot(); connect(); }
+setInterval(() => fetch("/api/snapshot").then(r => r.json()).then(d => renderMerchants(d.merchants)), 10000);
+snapshot(); connect();
+</script>
+</body>
+</html>

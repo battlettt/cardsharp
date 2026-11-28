@@ -1,0 +1,54 @@
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - name: lint
+        run: |
+          test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+          go vet ./...
+      - name: tests (race detector, in-process Kafka)
+        run: go test -race -count=1 ./...
+      - name: eval report is current
+        run: |
+          go run ./cmd/eval
+          git diff --exit-code docs/eval.md || (echo "docs/eval.md is stale: run 'make eval'" && exit 1)
+      - name: benchmark
+        run: go test ./internal/score -run xxx -bench . -benchmem
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' }}
+          tags: |
+            ghcr.io/battlettt/cardsharp:latest
+            ghcr.io/battlettt/cardsharp:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

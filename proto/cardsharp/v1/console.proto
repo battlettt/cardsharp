@@ -1,0 +1,82 @@
+syntax = "proto3";
+
+package cardsharp.v1;
+
+option go_package = "github.com/battlettt/cardsharp/internal/console/pb;pb";
+
+// Console is the analyst-facing read API over cardsharp's topics.
+// Everything it returns is a materialized view rebuilt from Kafka on start.
+service Console {
+  // Recent alerts, newest first. Filter by card to see one cardholder's history.
+  rpc ListAlerts(ListAlertsRequest) returns (ListAlertsResponse);
+  // Live quality numbers, measured against chargebacks as they arrive.
+  rpc GetStats(GetStatsRequest) returns (Stats);
+  // Merchants the investigator currently believes are compromised.
+  rpc ListFlaggedMerchants(ListFlaggedMerchantsRequest) returns (ListFlaggedMerchantsResponse);
+  // Server-streams alerts as they are committed.
+  rpc WatchAlerts(WatchAlertsRequest) returns (stream Alert);
+}
+
+message Reason {
+  string rule = 1;
+  double p = 2;
+  string detail = 3;
+}
+
+message Alert {
+  string txn_id = 1;
+  string card_id = 2;
+  string merchant_id = 3;
+  string category = 4;
+  int64 amount_cents = 5;
+  double score = 6;
+  string severity = 7;
+  repeated Reason reasons = 8;
+  int64 event_time_unix_ms = 9;
+  int64 scored_at_unix_ms = 10;
+  bool confirmed_fraud = 11;
+}
+
+message ListAlertsRequest {
+  string card_id = 1;
+  int32 limit = 2;
+}
+
+message ListAlertsResponse {
+  repeated Alert alerts = 1;
+}
+
+message GetStatsRequest {}
+
+message Stats {
+  int64 alerts = 1;
+  int64 blocks = 2;
+  int64 reviews = 3;
+  int64 chargebacks = 4;
+  int64 alerts_confirmed = 5;
+  int64 chargebacks_alerted = 6;
+  double precision = 7;
+  double recall = 8;
+  int64 duplicate_alerts = 9;
+  int64 flagged_merchants = 10;
+}
+
+message ListFlaggedMerchantsRequest {}
+
+message MerchantRisk {
+  string merchant_id = 1;
+  int32 fraud_cards = 2;
+  int32 total_cards = 3;
+  double rate = 4;
+  double wilson_low = 5;
+  double base_rate = 6;
+  double lift = 7;
+}
+
+message ListFlaggedMerchantsResponse {
+  repeated MerchantRisk merchants = 1;
+}
+
+message WatchAlertsRequest {
+  string card_id = 1;
+}
