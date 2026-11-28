@@ -16,6 +16,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/battlettt/cardsharp/internal/score"
@@ -26,6 +27,14 @@ var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 // cluster starts an in-process Kafka with cardsharp's topics.
 func cluster(t *testing.T) []string {
+	t.Helper()
+	_, brokers := clusterC(t)
+	return brokers
+}
+
+// clusterC is cluster, also returning the fake broker so a test can
+// interfere with requests.
+func clusterC(t *testing.T) (*kfake.Cluster, []string) {
 	t.Helper()
 	c, err := kfake.NewCluster(kfake.NumBrokers(1))
 	if err != nil {
@@ -43,7 +52,7 @@ func cluster(t *testing.T) []string {
 	if err := EnsureTopics(ctx, cl, 4, 1); err != nil {
 		t.Fatal(err)
 	}
-	return brokers
+	return c, brokers
 }
 
 func producer(t *testing.T, brokers []string) *kgo.Client {
@@ -255,6 +264,84 @@ func TestRestoreState(t *testing.T) {
 	}
 	if len(got[1]) != 0 {
 		t.Fatal("empty partition restored data")
+	}
+}
+
+// writeState commits (or aborts) one transaction of changelog writes, the
+// way the scorer produces them.
+func writeState(t *testing.T, brokers []string, commit bool, recs ...*kgo.Record) {
+	t.Helper()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.TransactionalID("test-writer"), kgo.RecordPartitioner(kgo.ManualPartitioner()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	ctx := context.Background()
+	if err := cl.BeginTransaction(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.ProduceSync(ctx, recs...).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.EndTransaction(ctx, kgo.TransactionEndTry(commit)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func stateRec(card string, n int) *kgo.Record {
+	st := score.NewCardState()
+	st.N, st.Seen = n, n
+	return &kgo.Record{Topic: TopicState, Partition: 0, Key: []byte(card), Value: st.Marshal()}
+}
+
+// A broker that is slow to answer must not look like the end of the
+// changelog. The first restore implementation stopped at the first empty
+// one-second poll; under load in CI that left 316 cards one update behind.
+func TestRestoreWaitsForASlowBroker(t *testing.T) {
+	c, brokers := clusterC(t)
+	writeState(t, brokers, true, stateRec("a", 1), stateRec("b", 1))
+	writeState(t, brokers, true, stateRec("a", 2))
+
+	delayed := false
+	c.ControlKey(int16(kmsg.Fetch), func(kmsg.Request) (kmsg.Response, error, bool) {
+		if !delayed {
+			delayed = true
+			time.Sleep(1500 * time.Millisecond)
+		}
+		c.KeepControl()
+		return nil, nil, false
+	})
+	got, err := RestoreState(context.Background(), brokers, newAdm(t, brokers), []int32{0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !delayed {
+		t.Fatal("the fetch was never delayed; the test did not test anything")
+	}
+	if got[0]["a"] == nil || got[0]["a"].N != 2 || got[0]["b"] == nil {
+		t.Fatalf("restore stopped early: a=%+v b=%+v", got[0]["a"], got[0]["b"])
+	}
+}
+
+// An aborted transaction at the end of the changelog (a scorer that died
+// mid-batch) has to be skipped, and the restore still has to finish rather
+// than wait for data that will never become visible.
+func TestRestoreFinishesOnAnAbortedTail(t *testing.T) {
+	brokers := cluster(t)
+	writeState(t, brokers, true, stateRec("a", 1))
+	writeState(t, brokers, false, stateRec("a", 99), stateRec("ghost", 1))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	got, err := RestoreState(ctx, brokers, newAdm(t, brokers), []int32{0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0]["a"] == nil || got[0]["a"].N != 1 {
+		t.Fatalf("aborted write leaked into state: %+v", got[0]["a"])
+	}
+	if _, ok := got[0]["ghost"]; ok {
+		t.Fatal("card from an aborted transaction was restored")
 	}
 }
 

@@ -43,6 +43,10 @@ type Scorer struct {
 	parts      map[int32]map[string]*score.CardState // partition -> card -> state
 	ready      bool
 	alertParts int32
+	// fatal is set when state for an assigned partition could not be fully
+	// rebuilt. Scoring on partial state silently corrupts profiles, so the
+	// next batch returns this error instead and the process exits.
+	fatal error
 }
 
 // NewScorer builds a scorer. Call Run to start it.
@@ -134,6 +138,12 @@ type batchResult struct {
 }
 
 func (s *Scorer) batch(ctx context.Context, sess *kgo.GroupTransactSession, fetches kgo.Fetches) error {
+	s.mu.Lock()
+	fatal := s.fatal
+	s.mu.Unlock()
+	if fatal != nil {
+		return fatal
+	}
 	if err := sess.Begin(); err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
@@ -295,7 +305,15 @@ func (s *Scorer) assigned(admCl *kgo.Client) func(context.Context, *kgo.Client, 
 		start := time.Now()
 		restored, err := RestoreState(ctx, s.cfg.Brokers, kadm.NewClient(admCl), parts)
 		if err != nil {
-			s.cfg.Log.Error("restore failed; starting those partitions cold", "err", err, "partitions", parts)
+			// Never score on a partial profile: its offsets have already moved
+			// past records it has not seen, so the gap would be permanent.
+			// Exiting releases the partitions and another attempt restores
+			// them from scratch.
+			s.cfg.Log.Error("restore failed; refusing to score on partial state", "err", err, "partitions", parts)
+			s.mu.Lock()
+			s.fatal = fmt.Errorf("restore partitions %v: %w", parts, err)
+			s.mu.Unlock()
+			return
 		}
 		s.mu.Lock()
 		cards := 0
@@ -345,6 +363,12 @@ func (s *Scorer) discoverAlertPartitions(ctx context.Context, adm *kadm.Client) 
 // and returns the latest state per card. Reading only to the stable offset
 // matters: anything after it belongs to a transaction that has not committed
 // (or never will, if its producer died), so it is not part of the truth.
+//
+// It finishes a partition only when it has read up to that offset, never
+// because the broker went quiet. An earlier version treated one empty poll
+// as "caught up"; under load a slow fetch looks exactly like that, the
+// restore stopped early, and 316 cards resumed from a profile one update
+// old (found by the second proving-ground run in nightshift).
 func RestoreState(ctx context.Context, brokers []string, adm *kadm.Client, parts []int32) (map[int32]map[string]*score.CardState, error) {
 	out := map[int32]map[string]*score.CardState{}
 	ends, err := adm.ListCommittedOffsets(ctx, TopicState)
@@ -373,6 +397,10 @@ func RestoreState(ctx context.Context, brokers []string, adm *kadm.Client, parts
 	cl, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
+		// Commit and abort markers are what make "read to the end" checkable:
+		// every changelog write is transactional, so the record just before
+		// the stable offset is always a marker, and aborted data is skipped.
+		kgo.KeepControlRecords(),
 		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{TopicState: want}),
 	)
 	if err != nil {
@@ -382,32 +410,33 @@ func RestoreState(ctx context.Context, brokers []string, adm *kadm.Client, parts
 	rctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	for len(remaining) > 0 {
-		// A short poll that comes back empty means we are caught up: the
-		// client only ever sees committed data, and nobody else writes to
-		// partitions we now own.
-		pctx, pcancel := context.WithTimeout(rctx, time.Second)
-		f := cl.PollFetches(pctx)
-		pcancel()
+		f := cl.PollFetches(rctx)
 		if rctx.Err() != nil {
-			return out, fmt.Errorf("restore timed out with %d partitions left", len(remaining))
-		}
-		if f.NumRecords() == 0 {
-			break
+			return out, fmt.Errorf("restore timed out with %d partitions not fully read", len(remaining))
 		}
 		f.EachRecord(func(r *kgo.Record) {
+			if end, ok := remaining[r.Partition]; ok && r.Offset+1 >= end {
+				delete(remaining, r.Partition)
+			}
+			if r.Attrs.IsControl() || r.Offset >= endOf(ends, r.Partition) {
+				return
+			}
 			if r.Value == nil {
 				delete(out[r.Partition], string(r.Key))
 			} else if st, err := score.UnmarshalState(r.Value); err == nil {
 				out[r.Partition][string(r.Key)] = st
 			}
 		})
-		// Fast path: every changelog write is transactional, so the offset
-		// just before the stable end is a commit marker, not data.
-		f.EachPartition(func(fp kgo.FetchTopicPartition) {
-			if end, ok := remaining[fp.Partition]; ok && len(fp.Records) > 0 && fp.Records[len(fp.Records)-1].Offset+2 >= end {
-				delete(remaining, fp.Partition)
-			}
-		})
 	}
 	return out, nil
+}
+
+// endOf is the stable end offset of a changelog partition at restore time.
+// Records at or past it were written after the restore started (by nobody,
+// in normal operation) and are ignored.
+func endOf(ends kadm.ListedOffsets, p int32) int64 {
+	if e, ok := ends.Lookup(TopicState, p); ok {
+		return e.Offset
+	}
+	return 0
 }
