@@ -11,7 +11,7 @@ It runs on a laptop with one `docker compose up`, and in Kubernetes with SLOs, l
 | **Catches** | 91.1% precision, 64.3% recall at the default threshold on 183,285 labelled transactions. A "flag anything over $500" rule gets 14.8% and 35.8%. ([eval](docs/eval.md)) |
 | **Card testing** | 30 of 30 attacks caught, blocking $39,780 of the $39,857 attempted. |
 | **Skimmers** | Both compromised terminals found from chargebacks alone, with no innocent merchant flagged. Feeding that back into scoring lifts skimmer-clone recall from 31% to 61% of transactions. |
-| **Survives** | 6 scorer SIGKILLs plus a broker kill under 300 txn/s: 54,477 transactions, 0 lost, 0 applied twice, 0 duplicate alerts. ([chaos](docs/chaos.md)) |
+| **Survives** | On Kubernetes, 5 scorer kills, a broker kill and a gateway kill after a 12,000 txn/s ramp: 2,573,120 transactions, 0 lost, 0 applied twice, 0 duplicate alerts. Locally, 6 scorer SIGKILLs and a broker kill at 300 txn/s: 54,477 transactions, same result. ([chaos](docs/chaos.md)) |
 | **Cost per decision** | 1.7 µs to score and update a card profile (Go benchmark, M-series laptop). |
 
 ## The problem
@@ -70,9 +70,9 @@ Each of these has an ADR with the alternatives considered:
 
 **Is it any good?** `go run ./cmd/eval` builds a synthetic economy (2,000 cardholders in Waterloo Region and beyond, 60 days, real city coordinates, four attack patterns and two kinds of legitimate weirdness like trips and big purchases), replays it through the exact scoring code the services run, and writes [docs/eval.md](docs/eval.md): precision and recall, per-scenario catch rates, money blocked, a threshold sweep, which rules do the work, and what it misses. CI fails if the report is stale, and regression tests fail if quality drops.
 
-**Is it correct under failure?** `make chaos` kills scorers and the broker under load, then `cmd/audit` reads every topic from the start and checks each card's applied-transaction counter against the distinct transactions in the input, that no alert repeats, and that every malformed record reached the dead-letter topic exactly once. See [docs/chaos.md](docs/chaos.md), including the bug it found.
+**Is it correct under failure?** `make chaos` kills scorers and the broker under load, then `cmd/audit` reads every topic from the start and checks each card's applied-transaction counter against the distinct transactions in the input, that no alert repeats, and that every malformed record reached the dead-letter topic exactly once. See [docs/chaos.md](docs/chaos.md), including the two bugs it found: client retries applied twice (caught locally) and a state restore that stopped early under a slow broker (caught on Kubernetes by [nightshift](https://github.com/battlettt/nightshift)'s weekly proving ground).
 
-**Tests:** unit tests for every rule and for the investigator's statistics, plus Kafka integration tests against an in-process broker (franz-go's `kfake`) covering exactly-once output, state restore across a replica handover, client-retry dedupe, the dead-letter path, and the gateway's all-or-nothing batches. Run with the race detector in CI.
+**Tests:** unit tests for every rule and for the investigator's statistics, plus Kafka integration tests against an in-process broker (franz-go's `kfake`) covering exactly-once output, state restore across a replica handover (including a deliberately slow broker and an aborted transaction at the end of the changelog), client-retry dedupe, the dead-letter path, and the gateway's all-or-nothing batches. Run with the race detector in CI.
 
 ## Run it
 
